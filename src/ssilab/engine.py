@@ -3,13 +3,45 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Callable, Literal, TypeVar
 
-from .errors import ReadOnlyTransaction, TransactionClosed
+from .errors import ReadOnlyTransaction, TransactionAborted, TransactionClosed, WriteConflict
 from .history import History, Read, Scan, TxnRecord, Write
 from .store import KeyRange, Store
 
 Isolation = Literal["snapshot", "serializable"]
+T = TypeVar("T")
+
+
+def retry(
+    db: Database,
+    fn: Callable[[Transaction], T],
+    max_attempts: int = 10,
+    read_only: bool = False,
+) -> T:
+    """Run ``fn`` in a fresh transaction until it commits.
+
+    Each attempt that ends in :class:`TransactionAborted` (a write conflict
+    or a serialization failure) counts toward ``db.stats.retries``.
+    """
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be at least 1")
+    for attempt in range(1, max_attempts + 1):
+        txn = db.begin(read_only=read_only)
+        try:
+            result = fn(txn)
+            if txn.active:
+                txn.commit()
+            return result
+        except TransactionAborted:
+            txn.abort()
+            if attempt == max_attempts:
+                raise
+            db.stats.retries += 1
+        except BaseException:
+            txn.abort()
+            raise
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 @dataclass
@@ -19,6 +51,7 @@ class Stats:
     aborted: int = 0
     write_conflicts: int = 0
     serialization_failures: int = 0
+    retries: int = 0
     versions_pruned: int = 0
 
 
@@ -143,7 +176,29 @@ class Database:
         """Latest committed state."""
         return self.store.snapshot(self._clock)
 
+    def run(
+        self,
+        fn: Callable[[Transaction], T],
+        max_attempts: int = 10,
+        read_only: bool = False,
+    ) -> T:
+        """Run ``fn`` in a transaction and commit, retrying on abort.
+
+        ``fn`` may be called several times, so it must not have side effects
+        outside the transaction. Raises the last abort error once
+        ``max_attempts`` is exhausted.
+        """
+        return retry(self, fn, max_attempts, read_only)
+
     def _commit(self, txn: Transaction) -> None:
+        # First committer wins: a version newer than our snapshot means a
+        # concurrent transaction already committed a write to the same key.
+        for key in txn.writes:
+            latest = self.store.latest(key)
+            if latest is not None and latest.begin_ts > txn.start_ts:
+                self._abort(txn)
+                self.stats.write_conflicts += 1
+                raise WriteConflict(txn.id, key)
         # Every commit, read-only ones included, takes a fresh timestamp so that
         # "committed before my snapshot" and "overlapped me" stay distinguishable.
         ts = self._clock + 1

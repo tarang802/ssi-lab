@@ -1,7 +1,7 @@
 """ssilab: an in-memory MVCC transaction engine with snapshot isolation and
 serializable snapshot isolation."""
 
-from .engine import Database, Stats, Transaction
+from .engine import Database, Stats, Transaction, retry
 from .errors import (
     ReadOnlyTransaction,
     SerializationFailure,
@@ -35,5 +35,6 @@ __all__ = [
     "TransactionClosed",
     "TransactionError",
     "WriteConflict",
+    "retry",
     "run",
 ]
