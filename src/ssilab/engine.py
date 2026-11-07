@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Literal, TypeVar
+from typing import Any, Callable, Literal, NoReturn, TypeVar
 
-from .errors import ReadOnlyTransaction, TransactionAborted, TransactionClosed, WriteConflict
+from .errors import (
+    ReadOnlyTransaction,
+    SerializationFailure,
+    TransactionAborted,
+    TransactionClosed,
+    WriteConflict,
+)
 from .history import History, Read, Scan, TxnRecord, Write
+from .ssi import SsiManager
 from .store import KeyRange, Store
 
 Isolation = Literal["snapshot", "serializable"]
@@ -65,6 +72,10 @@ class Transaction:
         self.status = "active"
         self.writes: dict[str, Any] = {}
         self.record = TxnRecord(txn_id, start_ts, read_only)
+        # rw-antidependency neighbours (serializable only): readers of data
+        # this transaction overwrote, and writers that overwrote data it read.
+        self.in_conflicts: set[Transaction] = set()
+        self.out_conflicts: set[Transaction] = set()
 
     def __repr__(self) -> str:
         return f"<Transaction {self.id} {self.status} start_ts={self.start_ts}>"
@@ -72,6 +83,14 @@ class Transaction:
     @property
     def active(self) -> bool:
         return self.status == "active"
+
+    @property
+    def in_conflict(self) -> bool:
+        return bool(self.in_conflicts)
+
+    @property
+    def out_conflict(self) -> bool:
+        return bool(self.out_conflicts)
 
     def get(self, key: str) -> Any:
         """Value of ``key`` in this transaction's snapshot, or its own write."""
@@ -82,6 +101,8 @@ class Transaction:
             return value
         version = self._db.store.visible(key, self.start_ts)
         value = version.value if version else None
+        if self._db._ssi is not None:
+            self._db._ssi.on_read(self, key)
         self.record.ops.append(Read(key, value, version.created_by if version else None))
         return value
 
@@ -96,6 +117,8 @@ class Transaction:
     def scan(self, rng: KeyRange) -> dict[str, Any]:
         """Every key in ``rng`` visible to this transaction, with its value."""
         self._check_active()
+        if self._db._ssi is not None:
+            self._db._ssi.on_scan(self, rng)
         result: dict[str, Any] = {}
         writers: dict[str, int] = {}
         for key in self._db.store.keys(rng):
@@ -139,7 +162,8 @@ class Database:
     """An in-memory MVCC database.
 
     ``isolation="snapshot"`` gives snapshot isolation (PostgreSQL's
-    REPEATABLE READ).
+    REPEATABLE READ); ``isolation="serializable"`` adds serializable
+    snapshot isolation on top (PostgreSQL's SERIALIZABLE).
     """
 
     def __init__(
@@ -159,6 +183,7 @@ class Database:
         for key, value in initial.items():
             self.store.install(key, value, 0, 0)
         self.history = History(initial)
+        self._ssi = SsiManager(self) if isolation == "serializable" else None
 
     @property
     def clock(self) -> int:
@@ -169,6 +194,8 @@ class Database:
         self._next_id += 1
         self.active[txn.id] = txn
         self.history.txns[txn.id] = txn.record
+        if self._ssi is not None:
+            self._ssi.on_begin(txn)
         self.stats.begun += 1
         return txn
 
@@ -199,6 +226,8 @@ class Database:
                 self._abort(txn)
                 self.stats.write_conflicts += 1
                 raise WriteConflict(txn.id, key)
+        if self._ssi is not None:
+            self._ssi.before_commit(txn)
         # Every commit, read-only ones included, takes a fresh timestamp so that
         # "committed before my snapshot" and "overlapped me" stay distinguishable.
         ts = self._clock + 1
@@ -208,10 +237,21 @@ class Database:
         txn.commit_ts = ts
         self._finish(txn, "committed")
         self.stats.committed += 1
+        if self._ssi is not None:
+            self._ssi.cleanup()
 
     def _abort(self, txn: Transaction) -> None:
         self._finish(txn, "aborted")
         self.stats.aborted += 1
+        if self._ssi is not None:
+            self._ssi.on_abort(txn)
+            self._ssi.cleanup()
+
+    def _fail(self, txn: Transaction, reason: str) -> NoReturn:
+        """Abort ``txn`` for a dangerous structure and raise."""
+        self._abort(txn)
+        self.stats.serialization_failures += 1
+        raise SerializationFailure(f"txn {txn.id}: {reason}", txn.id)
 
     def _finish(self, txn: Transaction, status: str) -> None:
         txn.status = status
