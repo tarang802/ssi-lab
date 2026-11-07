@@ -10,6 +10,7 @@ from .errors import (
     TransactionError,
     WriteConflict,
 )
+from . import oracle
 from .history import History
 from .runner import Abort, Begin, Commit, Get, Outcome, Put, ScanRange, run
 from .store import KeyRange
@@ -35,6 +36,7 @@ __all__ = [
     "TransactionClosed",
     "TransactionError",
     "WriteConflict",
+    "oracle",
     "retry",
     "run",
 ]
