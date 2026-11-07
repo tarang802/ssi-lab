@@ -1,0 +1,165 @@
+"""Transactions over the multi-version store."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from .errors import ReadOnlyTransaction, TransactionClosed
+from .history import History, Read, Scan, TxnRecord, Write
+from .store import KeyRange, Store
+
+Isolation = Literal["snapshot", "serializable"]
+
+
+@dataclass
+class Stats:
+    begun: int = 0
+    committed: int = 0
+    aborted: int = 0
+    write_conflicts: int = 0
+    serialization_failures: int = 0
+    versions_pruned: int = 0
+
+
+class Transaction:
+    def __init__(self, db: Database, txn_id: int, start_ts: int, read_only: bool) -> None:
+        self._db = db
+        self.id = txn_id
+        self.start_ts = start_ts
+        self.read_only = read_only
+        self.commit_ts: int | None = None
+        self.status = "active"
+        self.writes: dict[str, Any] = {}
+        self.record = TxnRecord(txn_id, start_ts, read_only)
+
+    def __repr__(self) -> str:
+        return f"<Transaction {self.id} {self.status} start_ts={self.start_ts}>"
+
+    @property
+    def active(self) -> bool:
+        return self.status == "active"
+
+    def get(self, key: str) -> Any:
+        """Value of ``key`` in this transaction's snapshot, or its own write."""
+        self._check_active()
+        if key in self.writes:
+            value = self.writes[key]
+            self.record.ops.append(Read(key, value, self.id))
+            return value
+        version = self._db.store.visible(key, self.start_ts)
+        value = version.value if version else None
+        self.record.ops.append(Read(key, value, version.created_by if version else None))
+        return value
+
+    def put(self, key: str, value: Any) -> None:
+        """Buffer a write; it becomes visible to others only on commit."""
+        self._check_active()
+        if self.read_only:
+            raise ReadOnlyTransaction(f"txn {self.id} is read-only")
+        self.writes[key] = value
+        self.record.ops.append(Write(key, value))
+
+    def scan(self, rng: KeyRange) -> dict[str, Any]:
+        """Every key in ``rng`` visible to this transaction, with its value."""
+        self._check_active()
+        result: dict[str, Any] = {}
+        writers: dict[str, int] = {}
+        for key in self._db.store.keys(rng):
+            version = self._db.store.visible(key, self.start_ts)
+            if version is not None:
+                result[key] = version.value
+                writers[key] = version.created_by
+        for key, value in self.writes.items():
+            if key in rng:
+                result[key] = value
+                writers[key] = self.id
+        result = dict(sorted(result.items()))
+        self.record.ops.append(Scan(rng, dict(result), writers))
+        return result
+
+    def commit(self) -> None:
+        self._check_active()
+        self._db._commit(self)
+
+    def abort(self) -> None:
+        if self.active:
+            self._db._abort(self)
+
+    def __enter__(self) -> Transaction:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if not self.active:
+            return
+        if exc_type is None:
+            self.commit()
+        else:
+            self.abort()
+
+    def _check_active(self) -> None:
+        if not self.active:
+            raise TransactionClosed(f"txn {self.id} is {self.status}")
+
+
+class Database:
+    """An in-memory MVCC database.
+
+    ``isolation="snapshot"`` gives snapshot isolation (PostgreSQL's
+    REPEATABLE READ).
+    """
+
+    def __init__(
+        self,
+        isolation: Isolation = "snapshot",
+        initial: dict[str, Any] | None = None,
+    ) -> None:
+        if isolation not in ("snapshot", "serializable"):
+            raise ValueError(f"unknown isolation level {isolation!r}")
+        self.isolation = isolation
+        self.store = Store()
+        self.stats = Stats()
+        self._clock = 0
+        self._next_id = 1
+        self.active: dict[int, Transaction] = {}
+        initial = dict(initial or {})
+        for key, value in initial.items():
+            self.store.install(key, value, 0, 0)
+        self.history = History(initial)
+
+    @property
+    def clock(self) -> int:
+        return self._clock
+
+    def begin(self, read_only: bool = False) -> Transaction:
+        txn = Transaction(self, self._next_id, self._clock, read_only)
+        self._next_id += 1
+        self.active[txn.id] = txn
+        self.history.txns[txn.id] = txn.record
+        self.stats.begun += 1
+        return txn
+
+    def snapshot(self) -> dict[str, Any]:
+        """Latest committed state."""
+        return self.store.snapshot(self._clock)
+
+    def _commit(self, txn: Transaction) -> None:
+        # Every commit, read-only ones included, takes a fresh timestamp so that
+        # "committed before my snapshot" and "overlapped me" stay distinguishable.
+        ts = self._clock + 1
+        for key, value in txn.writes.items():
+            self.store.install(key, value, txn.id, ts)
+        self._clock = ts
+        txn.commit_ts = ts
+        self._finish(txn, "committed")
+        self.stats.committed += 1
+
+    def _abort(self, txn: Transaction) -> None:
+        self._finish(txn, "aborted")
+        self.stats.aborted += 1
+
+    def _finish(self, txn: Transaction, status: str) -> None:
+        txn.status = status
+        txn.record.status = status
+        txn.record.commit_ts = txn.commit_ts
+        self.active.pop(txn.id, None)
