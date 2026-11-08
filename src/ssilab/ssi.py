@@ -26,41 +26,107 @@ if TYPE_CHECKING:
     from .engine import Database, Transaction
 
 
-class SireadTable:
-    """Which transactions read which keys or key ranges."""
+RELATION = "*"
 
-    def __init__(self) -> None:
+
+def group_of(key: str) -> str:
+    """Coarse lock granule for ``key``: the part before the first ``:``."""
+    return key.split(":", 1)[0] if ":" in key else ""
+
+
+class SireadTable:
+    """Which transactions read which keys or key ranges.
+
+    With a ``cap``, a transaction holding more than ``cap`` records has its
+    key records coarsened into one record per key group (the prefix before
+    the first ``:``). If that is still over the cap, everything collapses
+    into a single relation-wide record. Coarse records cover more keys than
+    were read, so they cost memory less and abort more: that trade-off is
+    what the cap experiment measures. PostgreSQL does the same with
+    tuple -> page -> relation predicate locks.
+    """
+
+    def __init__(self, cap: int | None = None) -> None:
+        if cap is not None and cap < 1:
+            raise ValueError("siread_cap must be at least 1")
+        self.cap = cap
         self.by_key: dict[str, set[int]] = {}
         self.keys_of: dict[int, set[str]] = {}
+        self.by_group: dict[str, set[int]] = {}
+        self.groups_of: dict[int, set[str]] = {}
         self.ranges_of: dict[int, set[KeyRange]] = {}
+        self.relation: set[int] = set()
+        self.peak = 0
+        self.coarsenings = 0
 
     def add_key(self, txn_id: int, key: str) -> None:
+        if txn_id in self.relation or group_of(key) in self.groups_of.get(txn_id, ()):
+            return
         self.by_key.setdefault(key, set()).add(txn_id)
         self.keys_of.setdefault(txn_id, set()).add(key)
+        self._enforce_cap(txn_id)
 
     def add_range(self, txn_id: int, rng: KeyRange) -> None:
+        if txn_id in self.relation:
+            return
         self.ranges_of.setdefault(txn_id, set()).add(rng)
+        self._enforce_cap(txn_id)
 
     def readers(self, key: str) -> set[int]:
         found = set(self.by_key.get(key, ()))
+        found |= self.by_group.get(group_of(key), set())
+        found |= self.relation
         for txn_id, ranges in self.ranges_of.items():
             if any(key in rng for rng in ranges):
                 found.add(txn_id)
         return found
 
     def release(self, txn_id: int) -> None:
+        self._drop_keys(txn_id)
+        for group in self.groups_of.pop(txn_id, ()):
+            holders = self.by_group.get(group)
+            if holders is not None:
+                holders.discard(txn_id)
+                if not holders:
+                    del self.by_group[group]
+        self.ranges_of.pop(txn_id, None)
+        self.relation.discard(txn_id)
+
+    def records(self, txn_id: int | None = None) -> int:
+        if txn_id is not None:
+            return (
+                len(self.keys_of.get(txn_id, ()))
+                + len(self.groups_of.get(txn_id, ()))
+                + len(self.ranges_of.get(txn_id, ()))
+                + (txn_id in self.relation)
+            )
+        return (
+            sum(len(k) for k in self.keys_of.values())
+            + sum(len(g) for g in self.groups_of.values())
+            + sum(len(r) for r in self.ranges_of.values())
+            + len(self.relation)
+        )
+
+    def _enforce_cap(self, txn_id: int) -> None:
+        if self.cap is not None and self.records(txn_id) > self.cap:
+            self.coarsenings += 1
+            for key in list(self.keys_of.get(txn_id, ())):
+                group = group_of(key)
+                self.by_group.setdefault(group, set()).add(txn_id)
+                self.groups_of.setdefault(txn_id, set()).add(group)
+            self._drop_keys(txn_id)
+            if self.records(txn_id) > self.cap:
+                self.release(txn_id)
+                self.relation.add(txn_id)
+        self.peak = max(self.peak, self.records())
+
+    def _drop_keys(self, txn_id: int) -> None:
         for key in self.keys_of.pop(txn_id, ()):
             holders = self.by_key.get(key)
             if holders is not None:
                 holders.discard(txn_id)
                 if not holders:
                     del self.by_key[key]
-        self.ranges_of.pop(txn_id, None)
-
-    def records(self, txn_id: int | None = None) -> int:
-        if txn_id is not None:
-            return len(self.keys_of.get(txn_id, ())) + len(self.ranges_of.get(txn_id, ()))
-        return sum(len(k) for k in self.keys_of.values()) + sum(len(r) for r in self.ranges_of.values())
 
 
 def concurrent(a: Transaction, b: Transaction) -> bool:
@@ -95,9 +161,9 @@ def dangerous(i: Transaction, p: Transaction, o: Transaction) -> bool:
 
 
 class SsiManager:
-    def __init__(self, db: Database) -> None:
+    def __init__(self, db: Database, siread_cap: int | None = None) -> None:
         self.db = db
-        self.sireads = SireadTable()
+        self.sireads = SireadTable(siread_cap)
         # Active transactions plus committed ones that still overlap an active one.
         self.tracked: dict[int, Transaction] = {}
 

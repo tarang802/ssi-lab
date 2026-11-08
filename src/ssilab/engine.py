@@ -170,6 +170,8 @@ class Database:
         self,
         isolation: Isolation = "snapshot",
         initial: dict[str, Any] | None = None,
+        siread_cap: int | None = None,
+        auto_vacuum: bool = True,
     ) -> None:
         if isolation not in ("snapshot", "serializable"):
             raise ValueError(f"unknown isolation level {isolation!r}")
@@ -183,7 +185,8 @@ class Database:
         for key, value in initial.items():
             self.store.install(key, value, 0, 0)
         self.history = History(initial)
-        self._ssi = SsiManager(self) if isolation == "serializable" else None
+        self._ssi = SsiManager(self, siread_cap) if isolation == "serializable" else None
+        self.auto_vacuum = auto_vacuum
 
     @property
     def clock(self) -> int:
@@ -202,6 +205,20 @@ class Database:
     def snapshot(self) -> dict[str, Any]:
         """Latest committed state."""
         return self.store.snapshot(self._clock)
+
+    def horizon(self) -> int:
+        """Oldest snapshot any active transaction can still read."""
+        return min((t.start_ts for t in self.active.values()), default=self._clock)
+
+    def vacuum(self) -> int:
+        """Drop versions no active or future snapshot can see; returns how many."""
+        removed = self.store.prune(self.horizon())
+        self.stats.versions_pruned += removed
+        return removed
+
+    def siread_records(self) -> int:
+        """SIREAD records currently held (0 under snapshot isolation)."""
+        return self._ssi.sireads.records() if self._ssi is not None else 0
 
     def run(
         self,
@@ -258,3 +275,5 @@ class Database:
         txn.record.status = status
         txn.record.commit_ts = txn.commit_ts
         self.active.pop(txn.id, None)
+        if self.auto_vacuum:
+            self.vacuum()
